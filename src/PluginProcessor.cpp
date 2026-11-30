@@ -105,6 +105,61 @@ juce::AudioProcessorValueTreeState::ParameterLayout GridSliceXiphosProcessor::cr
         ParameterID { pidSensitivity, 1 }, "Drag Sensitivity",
         StringArray { "Low", "Normal", "High", "Very High" }, 1));
 
+    // Master chain (v1.4): 3-band EQ with Digital / N / ISO modes.
+    layout.add (std::make_unique<AudioParameterChoice> (
+        ParameterID { pidEqMode, 1 }, "EQ Mode",
+        StringArray { "Digital", "N (Neve)", "ISO" }, 0));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidEqLowGain, 1 }, "EQ Low Gain (dB)",
+        NormalisableRange<float> (-15.0f, 15.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidEqMidGain, 1 }, "EQ Mid Gain (dB)",
+        NormalisableRange<float> (-15.0f, 15.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidEqHighGain, 1 }, "EQ High Gain (dB)",
+        NormalisableRange<float> (-15.0f, 15.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidEqLowFreq, 1 }, "EQ Low Freq (Hz)",
+        NormalisableRange<float> (40.0f, 400.0f, 1.0f, 0.4f), 100.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidEqMidFreq, 1 }, "EQ Mid Freq (Hz)",
+        NormalisableRange<float> (200.0f, 8000.0f, 1.0f, 0.4f), 1000.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidEqHighFreq, 1 }, "EQ High Freq (Hz)",
+        NormalisableRange<float> (2000.0f, 16000.0f, 1.0f, 0.4f), 8000.0f));
+    // ISO band levels: -50 dB acts as full kill.
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidIsoLow, 1 }, "ISO Low (dB)",
+        NormalisableRange<float> (-50.0f, 6.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidIsoMid, 1 }, "ISO Mid (dB)",
+        NormalisableRange<float> (-50.0f, 6.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidIsoHigh, 1 }, "ISO High (dB)",
+        NormalisableRange<float> (-50.0f, 6.0f, 0.1f), 0.0f));
+
+    // Built-in reverb (monitor chain only; exports stay dry).
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidRevMix, 1 }, "Reverb Mix (%)",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidRevSize, 1 }, "Reverb Size (%)",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidRevDamp, 1 }, "Reverb Damping (%)",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidRevWidth, 1 }, "Reverb Width (%)",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f));
+
+    // Soft clipper at the very end of the monitor chain.
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidClipCeil, 1 }, "Clip Ceiling (dB)",
+        NormalisableRange<float> (-6.0f, 0.0f, 0.1f), 0.0f));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        ParameterID { pidClipAmt, 1 }, "Clip Amount (%)",
+        NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f));
+
     return layout;
 }
 
@@ -119,6 +174,50 @@ void GridSliceXiphosProcessor::prepareToPlay (double sampleRate, int samplesPerB
     filterR.reset();
     for (auto& v : voices)
         v.active = false;
+
+    // Master chain
+    juce::dsp::ProcessSpec spec2 { sampleRate, (juce::uint32) samplesPerBlock, 2 };
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        eqLow[(size_t) ch].prepare (spec);
+        eqMid[(size_t) ch].prepare (spec);
+        eqHigh[(size_t) ch].prepare (spec);
+        isoLpA[(size_t) ch].prepare (spec);
+        isoLpB[(size_t) ch].prepare (spec);
+        isoHpA[(size_t) ch].prepare (spec);
+        isoHpB[(size_t) ch].prepare (spec);
+        kShelf[(size_t) ch].prepare (spec);
+        kHp[(size_t) ch].prepare (spec);
+
+        // BS.1770 K-weighting: stage 1 shelf + stage 2 high-pass.
+        kShelf[(size_t) ch].coefficients =
+            juce::dsp::IIR::Coefficients<float>::makeHighShelf (
+                sampleRate, 1681.974450955533, 0.7071752369554196,
+                juce::Decibels::decibelsToGain (3.999843853973347));
+        kHp[(size_t) ch].coefficients =
+            juce::dsp::IIR::Coefficients<float>::makeHighPass (
+                sampleRate, 38.13547087602444, 0.5003270373238773);
+
+        // ISO crossovers: Linkwitz-Riley 4th order = two cascaded
+        // Butterworth sections (Q = 0.7071) at 250 Hz / 4 kHz.
+        auto lp = juce::dsp::IIR::Coefficients<float>::makeLowPass (sampleRate, 250.0, 0.70710678);
+        auto hp = juce::dsp::IIR::Coefficients<float>::makeHighPass (sampleRate, 4000.0, 0.70710678);
+        isoLpA[(size_t) ch].coefficients = lp;
+        isoLpB[(size_t) ch].coefficients = lp;
+        isoHpA[(size_t) ch].coefficients = hp;
+        isoHpB[(size_t) ch].coefficients = hp;
+    }
+    reverb.prepare (spec2);
+    reverb.reset();
+    isoDry.setSize (2, samplesPerBlock);
+    isoLowBuf.setSize (2, samplesPerBlock);
+    isoHighBuf.setSize (2, samplesPerBlock);
+    for (auto& s : statRing)
+        s = {};
+    statHead = 0;
+    lufsM.store (-70.0f);
+    lufsS.store (-70.0f);
+    peakDb.store (-70.0f);
 }
 
 void GridSliceXiphosProcessor::releaseResources() {}
@@ -401,7 +500,177 @@ void GridSliceXiphosProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         }
     }
 
+    // Master chain: EQ/ISO -> reverb -> gain -> clipper (monitor only;
+    // slice export always stays dry).
+    applyEqOrIso (buffer);
+
+    const float revMix = paramFloat (pidRevMix) * 0.01f;
+    if (revMix > 0.001f)
+    {
+        juce::dsp::Reverb::Parameters rp;
+        rp.roomSize = paramFloat (pidRevSize) * 0.01f;
+        rp.damping = paramFloat (pidRevDamp) * 0.01f;
+        rp.width = paramFloat (pidRevWidth) * 0.01f;
+        rp.wetLevel = revMix;
+        rp.dryLevel = 1.0f - revMix;
+        rp.freezeMode = 0.0f;
+        reverb.setParameters (rp);
+        juce::dsp::AudioBlock<float> block (buffer);
+        juce::dsp::ProcessContextReplacing<float> ctx (block);
+        reverb.process (ctx);
+    }
+
     buffer.applyGain (juce::Decibels::decibelsToGain (paramFloat (pidGainDb)));
+
+    applyClipper (buffer);
+    measureLufs (buffer);
+}
+
+//==============================================================================
+// Master chain (audio thread)
+
+void GridSliceXiphosProcessor::applyEqOrIso (juce::AudioBuffer<float>& buffer)
+{
+    const int mode = (int) paramFloat (pidEqMode);
+    const int numCh = juce::jmin (2, buffer.getNumChannels());
+    const int n = buffer.getNumSamples();
+    const double sr = currentHostSampleRate;
+    using Coeffs = juce::dsp::IIR::Coefficients<float>;
+
+    if (mode == 2)
+    {
+        // ISO: Linkwitz-Riley crossovers at 250 Hz / 4 kHz; the mid band
+        // is what remains (in - low - high), so the bands sum flat.
+        if (isoDry.getNumSamples() < n)
+        {
+            isoDry.setSize (2, n, false, false, true);
+            isoLowBuf.setSize (2, n, false, false, true);
+            isoHighBuf.setSize (2, n, false, false, true);
+        }
+        auto levelGain = [] (float db)
+        {
+            return db <= -49.5f ? 0.0f : juce::Decibels::decibelsToGain (db);
+        };
+        const float lg = levelGain (paramFloat (pidIsoLow));
+        const float mg = levelGain (paramFloat (pidIsoMid));
+        const float hg = levelGain (paramFloat (pidIsoHigh));
+
+        for (int ch = 0; ch < numCh; ++ch)
+        {
+            isoDry.copyFrom (ch, 0, buffer, ch, 0, n);
+            auto& lpA = isoLpA[(size_t) ch];
+            auto& lpB = isoLpB[(size_t) ch];
+            auto& hpA = isoHpA[(size_t) ch];
+            auto& hpB = isoHpB[(size_t) ch];
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = isoDry.getSample (ch, i);
+                isoLowBuf.setSample (ch, i, lpB.processSample (lpA.processSample (x)));
+                isoHighBuf.setSample (ch, i, hpB.processSample (hpA.processSample (x)));
+            }
+        }
+        for (int ch = 0; ch < numCh; ++ch)
+            for (int i = 0; i < n; ++i)
+            {
+                const float lo = isoLowBuf.getSample (ch, i);
+                const float hi = isoHighBuf.getSample (ch, i);
+                const float mid = isoDry.getSample (ch, i) - lo - hi;
+                buffer.setSample (ch, i, lo * lg + mid * mg + hi * hg);
+            }
+        return;
+    }
+
+    const float gL = paramFloat (pidEqLowGain);
+    const float gM = paramFloat (pidEqMidGain);
+    const float gH = paramFloat (pidEqHighGain);
+    const bool neve = (mode == 1);
+    if (! neve && std::abs (gL) < 0.05f && std::abs (gM) < 0.05f && std::abs (gH) < 0.05f)
+        return; // digital + flat = true bypass
+
+    const double qShelf = neve ? 0.5 : 0.9;   // N mode: gentler shoulders
+    const double qMid = neve ? 0.6 : 1.2;     // N mode: wider peak
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        eqLow[(size_t) ch].coefficients = Coeffs::makeLowShelf (
+            sr, paramFloat (pidEqLowFreq), qShelf, juce::Decibels::decibelsToGain (gL));
+        eqMid[(size_t) ch].coefficients = Coeffs::makePeakFilter (
+            sr, paramFloat (pidEqMidFreq), qMid, juce::Decibels::decibelsToGain (gM));
+        eqHigh[(size_t) ch].coefficients = Coeffs::makeHighShelf (
+            sr, paramFloat (pidEqHighFreq), qShelf, juce::Decibels::decibelsToGain (gH));
+
+        for (int i = 0; i < n; ++i)
+        {
+            float s = buffer.getSample (ch, i);
+            s = eqLow[(size_t) ch].processSample (s);
+            s = eqMid[(size_t) ch].processSample (s);
+            s = eqHigh[(size_t) ch].processSample (s);
+            if (neve) // one gentle tanh saturation stage (lightweight N flavour)
+                s = std::tanh (1.2f * s) * 1.1f;
+            buffer.setSample (ch, i, s);
+        }
+    }
+}
+
+void GridSliceXiphosProcessor::applyClipper (juce::AudioBuffer<float>& buffer)
+{
+    const float amt = paramFloat (pidClipAmt) * 0.01f;
+    if (amt <= 0.001f)
+        return; // Amount 0 = off
+    const float ceilLin = juce::Decibels::decibelsToGain (paramFloat (pidClipCeil));
+    const float drive = 1.0f + amt * 5.0f;
+    const float norm = ceilLin / std::tanh (drive);
+    for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+            buffer.setSample (ch, i, std::tanh (drive * buffer.getSample (ch, i)) * norm);
+}
+
+void GridSliceXiphosProcessor::measureLufs (juce::AudioBuffer<float>& buffer)
+{
+    const int numCh = juce::jmin (2, buffer.getNumChannels());
+    const int n = buffer.getNumSamples();
+    if (n <= 0)
+        return;
+
+    double sumSq = 0.0;
+    float peak = 0.0f;
+    for (int ch = 0; ch < numCh; ++ch)
+        for (int i = 0; i < n; ++i)
+        {
+            const float raw = buffer.getSample (ch, i);
+            peak = juce::jmax (peak, std::abs (raw));
+            float s = kShelf[(size_t) ch].processSample (raw);
+            s = kHp[(size_t) ch].processSample (s);
+            sumSq += (double) s * (double) s;
+        }
+
+    auto& st = statRing[(size_t) statHead];
+    st.sumSq = sumSq;
+    st.n = n;
+    statHead = (statHead + 1) % (int) statRing.size();
+
+    auto windowLufs = [this] (double seconds)
+    {
+        const double target = seconds * currentHostSampleRate;
+        const int size = (int) statRing.size();
+        double sq = 0.0, cnt = 0.0;
+        for (int k = 0; k < size && cnt < target; ++k)
+        {
+            const auto& s = statRing[(size_t) (((statHead - 1 - k) % size + size) % size)];
+            if (s.n <= 0)
+                break;
+            sq += s.sumSq;
+            cnt += (double) s.n;
+        }
+        if (cnt <= 0.0)
+            return -70.0;
+        const double z = sq / cnt; // = meanSquare(L) + meanSquare(R)
+        return z <= 1.0e-12 ? -70.0 : -0.691 + 10.0 * std::log10 (z);
+    };
+
+    lufsM.store ((float) windowLufs (0.4));
+    lufsS.store ((float) windowLufs (3.0));
+    const float newPeakDb = peak > 0.0f ? juce::Decibels::gainToDecibels (peak) : -70.0f;
+    peakDb.store (juce::jmax (newPeakDb, peakDb.load() - 0.3f));
 }
 
 //==============================================================================

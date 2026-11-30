@@ -395,9 +395,9 @@ GridSliceXiphosEditor::GridSliceXiphosEditor (GridSliceXiphosProcessor& p)
     : AudioProcessorEditor (&p), proc (p), waveform (p)
 {
     setLookAndFeel (&y2kLnf);
-    setSize (980, 720);
+    setSize (1000, 900);
     setResizable (true, true);
-    setResizeLimits (780, 620, 1600, 1200);
+    setResizeLimits (820, 840, 1600, 1300);
 
     addAndMakeVisible (waveform);
     addAndMakeVisible (loadButton);
@@ -472,6 +472,31 @@ GridSliceXiphosEditor::GridSliceXiphosEditor (GridSliceXiphosProcessor& p)
     setupChoice (bgAspectBox, bgAspectLabel, "BG Aspect", GridSliceXiphosProcessor::pidBgAspect);
     setupChoice (sensitivityBox, sensitivityLabel, "Sensitivity", GridSliceXiphosProcessor::pidSensitivity);
 
+    // Master chain (v1.4): EQ / ISO knobs, freq + reverb + clipper sliders.
+    setupChoice (eqModeBox, eqModeTitle, "EQ Mode", GridSliceXiphosProcessor::pidEqMode);
+    eqModeTitle.setJustificationType (juce::Justification::centred);
+    setupKnob (eqLowSlider, eqLowLabel, "Low");
+    setupKnob (eqMidSlider, eqMidLabel, "Mid");
+    setupKnob (eqHighSlider, eqHighLabel, "High");
+    setupKnob (isoLowSlider, isoLowLabel, "ISO Low");
+    setupKnob (isoMidSlider, isoMidLabel, "ISO Mid");
+    setupKnob (isoHighSlider, isoHighLabel, "ISO High");
+    setupSlider (eqLowFreqSlider, eqLowFreqLabel, "Low Hz");
+    setupSlider (eqMidFreqSlider, eqMidFreqLabel, "Mid Hz");
+    setupSlider (eqHighFreqSlider, eqHighFreqLabel, "High Hz");
+    setupSlider (revMixSlider, revMixLabel, "Rev Mix");
+    setupSlider (revSizeSlider, revSizeLabel, "Rev Size");
+    setupSlider (revDampSlider, revDampLabel, "Rev Damp");
+    setupSlider (clipCeilSlider, clipCeilLabel, "Clip Ceil");
+    setupSlider (clipAmtSlider, clipAmtLabel, "Clip Amt");
+
+    lufsLabel.setFont (juce::Font (11.0f, juce::Font::bold));
+    lufsLabel.setJustificationType (juce::Justification::right);
+    lufsLabel.setColour (juce::Label::backgroundColourId, juce::Colour (0xcc0a1428));
+    lufsLabel.setColour (juce::Label::textColourId, juce::Colour (0xffffce54));
+    lufsLabel.setText ("M --  S --  Peak --", juce::dontSendNotification);
+    addAndMakeVisible (lufsLabel);
+
     syncLabel.setText ("Sync", juce::dontSendNotification);
     syncLabel.setFont (juce::Font (12.5f, juce::Font::bold));
     addAndMakeVisible (syncLabel);
@@ -504,6 +529,24 @@ GridSliceXiphosEditor::GridSliceXiphosEditor (GridSliceXiphosProcessor& p)
     sensitivityBox.onChange = [this] { applySensitivity(); };
     applyPalette();
     applySensitivity();
+
+    eqModeAtt.reset (new ComboAtt (apvts, GridSliceXiphosProcessor::pidEqMode, eqModeBox));
+    eqLowAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidEqLowGain, eqLowSlider));
+    eqMidAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidEqMidGain, eqMidSlider));
+    eqHighAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidEqHighGain, eqHighSlider));
+    isoLowAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidIsoLow, isoLowSlider));
+    isoMidAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidIsoMid, isoMidSlider));
+    isoHighAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidIsoHigh, isoHighSlider));
+    eqLowFreqAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidEqLowFreq, eqLowFreqSlider));
+    eqMidFreqAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidEqMidFreq, eqMidFreqSlider));
+    eqHighFreqAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidEqHighFreq, eqHighFreqSlider));
+    revMixAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevMix, revMixSlider));
+    revSizeAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevSize, revSizeSlider));
+    revDampAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevDamp, revDampSlider));
+    clipCeilAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidClipCeil, clipCeilSlider));
+    clipAmtAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidClipAmt, clipAmtSlider));
+    eqModeBox.onChange = [this] { updateEqVisibility(); };
+    updateEqVisibility();
 
     waveform.onSliceSelected = [this] { updateInfoLabel(); };
     updateInfoLabel();
@@ -621,7 +664,7 @@ void GridSliceXiphosEditor::paint (juce::Graphics& g)
     g.drawRoundedRectangle (badge, 10.0f, 1.2f);
     g.setColour (juce::Colours::white);
     g.setFont (juce::Font (12.0f, juce::Font::bold));
-    g.drawText ("Beta 2", badge.toNearestInt(), juce::Justification::centred);
+    g.drawText ("Beta 3", badge.toNearestInt(), juce::Justification::centred);
 
     // Gold medal seals (top-right).
     {
@@ -714,9 +757,11 @@ void GridSliceXiphosEditor::resized()
     topRow.removeFromLeft (12);
     fileLabel.setBounds (topRow);
 
+    lufsLabel.setBounds (getWidth() - 372, getHeight() - 20, 364, 20);
+
     // Reserve the fixed-height control block at the bottom; the waveform
     // takes whatever space remains in the middle.
-    auto bottomArea = area.removeFromBottom (34 * 4 + 6 * 4 + 16 + 88 + 8);
+    auto bottomArea = area.removeFromBottom (34 * 6 + 6 * 6 + (16 + 88) * 2 + 8);
     area.removeFromTop (6);
     waveform.setBounds (area.removeFromTop (juce::jmax (140, area.getHeight() - 26)));
     area.removeFromTop (4);
@@ -747,26 +792,92 @@ void GridSliceXiphosEditor::resized()
                               { &skinLabel, &skinBox } });
     placeRowIn (bottomArea, { { &uiColorLabel, &uiColorBox }, { &bgAspectLabel, &bgAspectBox },
                               { &sensitivityLabel, &sensitivityBox } });
+    placeRowIn (bottomArea, { { &eqLowFreqLabel, &eqLowFreqSlider }, { &eqMidFreqLabel, &eqMidFreqSlider },
+                              { &eqHighFreqLabel, &eqHighFreqSlider } });
+    placeRowIn (bottomArea, { { &revMixLabel, &revMixSlider }, { &revSizeLabel, &revSizeSlider },
+                              { &revDampLabel, &revDampSlider }, { &clipCeilLabel, &clipCeilSlider },
+                              { &clipAmtLabel, &clipAmtSlider } });
 
     // ADSR knob row: labels strip + knobs.
-    auto knobLabels = bottomArea.removeFromTop (16);
-    auto knobRow = bottomArea.removeFromTop (88);
-    juce::Label* kLabels[4] = { &attackLabel, &decayLabel, &sustainLabel, &releaseLabel };
-    juce::Slider* kSliders[4] = { &attackSlider, &decaySlider, &sustainSlider, &releaseSlider };
-    const int cellW = knobRow.getWidth() / 4;
-    for (int i = 0; i < 4; ++i)
+    auto placeKnobs = [&bottomArea] (juce::Label* labels[], juce::Slider* sliders[], int count)
     {
-        auto lc = knobLabels.removeFromLeft (cellW);
-        kLabels[i]->setBounds (lc);
-        auto kc = knobRow.removeFromLeft (cellW);
-        kSliders[i]->setBounds (kc.withSizeKeepingCentre (juce::jmin (110, cellW - 8), 88));
+        auto labelStrip = bottomArea.removeFromTop (16);
+        auto knobRow = bottomArea.removeFromTop (88);
+        const int cellW = knobRow.getWidth() / count;
+        for (int i = 0; i < count; ++i)
+        {
+            labels[i]->setBounds (labelStrip.removeFromLeft (cellW));
+            auto kc = knobRow.removeFromLeft (cellW);
+            sliders[i]->setBounds (kc.withSizeKeepingCentre (juce::jmin (110, cellW - 8), 88));
+        }
+    };
+    {
+        juce::Label* l[4] = { &attackLabel, &decayLabel, &sustainLabel, &releaseLabel };
+        juce::Slider* s[4] = { &attackSlider, &decaySlider, &sustainSlider, &releaseSlider };
+        placeKnobs (l, s, 4);
     }
+    // EQ / ISO knob row: cell 1 is the mode selector, cells 2-4 are the
+    // band knobs (EQ gains and ISO levels share the cells, one set visible).
+    {
+        auto labelStrip = bottomArea.removeFromTop (16);
+        auto knobRow = bottomArea.removeFromTop (88);
+        const int cellW = knobRow.getWidth() / 4;
+        eqModeTitle.setBounds (labelStrip.removeFromLeft (cellW));
+        eqLowLabel.setBounds (labelStrip.removeFromLeft (cellW));
+        eqMidLabel.setBounds (labelStrip.removeFromLeft (cellW));
+        eqHighLabel.setBounds (labelStrip);
+        isoLowLabel.setBounds (eqLowLabel.getBounds());
+        isoMidLabel.setBounds (eqMidLabel.getBounds());
+        isoHighLabel.setBounds (eqHighLabel.getBounds());
+
+        eqModeBox.setBounds (knobRow.removeFromLeft (cellW).reduced (10, 28));
+        auto kc = knobRow.removeFromLeft (cellW);
+        eqLowSlider.setBounds (kc.withSizeKeepingCentre (juce::jmin (110, cellW - 8), 88));
+        isoLowSlider.setBounds (eqLowSlider.getBounds());
+        kc = knobRow.removeFromLeft (cellW);
+        eqMidSlider.setBounds (kc.withSizeKeepingCentre (juce::jmin (110, cellW - 8), 88));
+        isoMidSlider.setBounds (eqMidSlider.getBounds());
+        kc = knobRow;
+        eqHighSlider.setBounds (kc.withSizeKeepingCentre (juce::jmin (110, cellW - 8), 88));
+        isoHighSlider.setBounds (eqHighSlider.getBounds());
+    }
+}
+
+void GridSliceXiphosEditor::updateEqVisibility()
+{
+    const bool iso = (int) proc.getApvts()
+                              .getRawParameterValue (GridSliceXiphosProcessor::pidEqMode)
+                              ->load() == 2;
+    for (auto* c : { (juce::Component*) &eqLowSlider, (juce::Component*) &eqMidSlider,
+                     (juce::Component*) &eqHighSlider, (juce::Component*) &eqLowLabel,
+                     (juce::Component*) &eqMidLabel, (juce::Component*) &eqHighLabel,
+                     (juce::Component*) &eqLowFreqSlider, (juce::Component*) &eqMidFreqSlider,
+                     (juce::Component*) &eqHighFreqSlider, (juce::Component*) &eqLowFreqLabel,
+                     (juce::Component*) &eqMidFreqLabel, (juce::Component*) &eqHighFreqLabel })
+        c->setVisible (! iso);
+    for (auto* c : { (juce::Component*) &isoLowSlider, (juce::Component*) &isoMidSlider,
+                     (juce::Component*) &isoHighSlider, (juce::Component*) &isoLowLabel,
+                     (juce::Component*) &isoMidLabel, (juce::Component*) &isoHighLabel })
+        c->setVisible (iso);
+}
+
+void GridSliceXiphosEditor::updateLufsLabel()
+{
+    auto fmt = [] (float v)
+    {
+        return v <= -69.0f ? juce::String ("--") : juce::String (v, 1);
+    };
+    lufsLabel.setText ("LUFS  M " + fmt (proc.getLufsMomentary())
+                       + "   S " + fmt (proc.getLufsShortTerm())
+                       + "   Peak " + fmt (proc.getPeakDbfs()) + " dB",
+                       juce::dontSendNotification);
 }
 
 void GridSliceXiphosEditor::timerCallback()
 {
     reloadGuiImageIfNeeded();
     updateInfoLabel();
+    updateLufsLabel();
     const int playing = proc.getCurrentlyPlayingSlice();
     if (playing != lastPlayingSlice)
     {
@@ -832,7 +943,12 @@ void GridSliceXiphosEditor::applySensitivity()
     const int drag = dragPx[juce::jlimit (0, 3, idx)];
     for (auto* s : { &bpmSlider, &offsetSlider, &rootSlider, &fadeSlider,
                      &cutoffSlider, &resonanceSlider, &gainSlider, &imgOpacitySlider,
-                     &attackSlider, &decaySlider, &sustainSlider, &releaseSlider })
+                     &attackSlider, &decaySlider, &sustainSlider, &releaseSlider,
+                     &eqLowSlider, &eqMidSlider, &eqHighSlider,
+                     &isoLowSlider, &isoMidSlider, &isoHighSlider,
+                     &eqLowFreqSlider, &eqMidFreqSlider, &eqHighFreqSlider,
+                     &revMixSlider, &revSizeSlider, &revDampSlider,
+                     &clipCeilSlider, &clipAmtSlider })
         s->setMouseDragSensitivity (drag);
 }
 
@@ -872,6 +988,9 @@ Slicex の頭出し（先頭からの再生）とは違い、等間隔グリッ�
 ・Colour：色覚に合わせた UI パレット（Normal / P型 / D型 / T型）
 ・BG Aspect：壁紙の比率（Native / 4:3→16:9 / 16:10→16:9）
 ・Sensitivity：スライダーとノブのドラッグ感度
+・EQ Mode：Digital（クリーン）／ N（Neve風の軽いサチュレーション）／ ISO（-∞フルキルのアイソレーター、250Hz/4kHz固定）
+・Rev Mix ほかのリバーブ、Clip（ソフトクリッパー）は試聴用です。書き出しは常にドライです
+・右下の LUFS 表示（M / S / Peak）は出力の目安です
 
 ※ 本プラグインは Beta 版です。自己責任でお使いください。
 )TXT";

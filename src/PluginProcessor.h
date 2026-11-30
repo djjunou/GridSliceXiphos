@@ -105,6 +105,28 @@ public:
     static constexpr const char* pidUiColor    = "uiColor";    // 0 normal, 1 P, 2 D, 3 T
     static constexpr const char* pidBgAspect   = "bgAspect";   // 0 native, 1 4:3->16:9, 2 16:10->16:9
     static constexpr const char* pidSensitivity = "sensitivity"; // drag sensitivity choice
+    // v1.4 master chain: EQ / ISO, reverb, clipper, LUFS meter (monitor only)
+    static constexpr const char* pidEqMode     = "eqMode";     // 0 digital, 1 N, 2 ISO
+    static constexpr const char* pidEqLowGain  = "eqLowGain";
+    static constexpr const char* pidEqMidGain  = "eqMidGain";
+    static constexpr const char* pidEqHighGain = "eqHighGain";
+    static constexpr const char* pidEqLowFreq  = "eqLowFreq";
+    static constexpr const char* pidEqMidFreq  = "eqMidFreq";
+    static constexpr const char* pidEqHighFreq = "eqHighFreq";
+    static constexpr const char* pidIsoLow     = "isoLow";
+    static constexpr const char* pidIsoMid     = "isoMid";
+    static constexpr const char* pidIsoHigh    = "isoHigh";
+    static constexpr const char* pidRevMix     = "revMix";
+    static constexpr const char* pidRevSize    = "revSize";
+    static constexpr const char* pidRevDamp    = "revDamp";
+    static constexpr const char* pidRevWidth   = "revWidth";
+    static constexpr const char* pidClipCeil   = "clipCeil";
+    static constexpr const char* pidClipAmt    = "clipAmt";
+
+    // LUFS meter values (read by the editor; measurement only)
+    float getLufsMomentary() const { return lufsM.load(); }
+    float getLufsShortTerm() const { return lufsS.load(); }
+    float getPeakDbfs() const { return peakDb.load(); }
 
 private:
     //==========================================================================
@@ -125,6 +147,9 @@ private:
                      std::shared_ptr<const LoadedSample>& snap);
     void renderVoices (juce::AudioBuffer<float>& buffer,
                        std::shared_ptr<const LoadedSample>& snap);
+    void applyEqOrIso (juce::AudioBuffer<float>& buffer);
+    void applyClipper (juce::AudioBuffer<float>& buffer);
+    void measureLufs (juce::AudioBuffer<float>& buffer);
     float paramFloat (const char* id) const
     {
         return apvts.getRawParameterValue (id)->load();
@@ -142,6 +167,20 @@ private:
     std::array<Voice, 32> voices;               // audio thread only
     juce::dsp::StateVariableTPTFilter<float> filterL, filterR;
     double currentHostSampleRate = 44100.0;
+
+    // Master chain (audio thread only)
+    using IIRFilter = juce::dsp::IIR::Filter<float>;
+    std::array<IIRFilter, 2> eqLow, eqMid, eqHigh;
+    std::array<IIRFilter, 2> isoLpA, isoLpB, isoHpA, isoHpB; // LR4 crossovers
+    juce::AudioBuffer<float> isoDry, isoLowBuf, isoHighBuf;
+    juce::dsp::Reverb reverb;
+
+    // LUFS (BS.1770 K-weighting) measurement
+    std::array<IIRFilter, 2> kShelf, kHp;
+    struct BlockStat { double sumSq = 0.0; int n = 0; };
+    std::array<BlockStat, 1024> statRing {};
+    int statHead = 0;
+    std::atomic<float> lufsM { -70.0f }, lufsS { -70.0f }, peakDb { -70.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GridSliceXiphosProcessor)
 };

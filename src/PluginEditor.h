@@ -103,6 +103,8 @@ private:
     void showTutorial();
     void applyPalette();
     void applySensitivity();
+    void updateEqVisibility();
+    void updateLufsLabel();
 
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ComboAtt  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
@@ -133,12 +135,32 @@ private:
     juce::Slider attackSlider, decaySlider, sustainSlider, releaseSlider;
     juce::ComboBox uiColorBox, bgAspectBox, sensitivityBox;
 
+    // Master chain controls (v1.4)
+    juce::Label eqModeTitle, eqLowLabel, eqMidLabel, eqHighLabel,
+                isoLowLabel, isoMidLabel, isoHighLabel,
+                eqLowFreqLabel, eqMidFreqLabel, eqHighFreqLabel,
+                revMixLabel, revSizeLabel, revDampLabel,
+                clipCeilLabel, clipAmtLabel;
+    juce::ComboBox eqModeBox;
+    juce::Slider eqLowSlider, eqMidSlider, eqHighSlider,
+                 isoLowSlider, isoMidSlider, isoHighSlider,
+                 eqLowFreqSlider, eqMidFreqSlider, eqHighFreqSlider,
+                 revMixSlider, revSizeSlider, revDampSlider,
+                 clipCeilSlider, clipAmtSlider;
+    juce::Label lufsLabel;
+
     std::unique_ptr<SliderAtt> bpmAtt, offsetAtt, rootAtt, fadeAtt,
                                cutoffAtt, resonanceAtt, gainAtt, imgOpacityAtt;
     std::unique_ptr<ComboAtt> divisionAtt, playModeAtt, filterAtt, skinAtt;
     std::unique_ptr<ButtonAtt> syncAtt;
     std::unique_ptr<SliderAtt> attackAtt, decayAtt, sustainAtt, releaseAtt;
     std::unique_ptr<ComboAtt> uiColorAtt, bgAspectAtt, sensitivityAtt;
+    std::unique_ptr<ComboAtt> eqModeAtt;
+    std::unique_ptr<SliderAtt> eqLowAtt, eqMidAtt, eqHighAtt,
+                               isoLowAtt, isoMidAtt, isoHighAtt,
+                               eqLowFreqAtt, eqMidFreqAtt, eqHighFreqAtt,
+                               revMixAtt, revSizeAtt, revDampAtt,
+                               clipCeilAtt, clipAmtAtt;
     int currentPaletteIndex = -1;
 
     std::unique_ptr<juce::FileChooser> chooser;
