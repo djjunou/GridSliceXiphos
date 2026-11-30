@@ -4,7 +4,7 @@
 
 # GridSliceXiphos — BPMグリッド・スライサー (VST3 / AU / Standalone)
 
-**v1.3.0 Beta 2**
+**v1.4.0 Beta 3**
 
 Slicex の不満点ひとつを解消するために作った、軽量なサンプルスライサーです。
 
@@ -44,6 +44,15 @@ Slicex の不満点ひとつを解消するために作った、軽量なサン�
   - スキン差し替えは `assets/skins/` のPNGを同名で置き換えて再ビルド（コード変更不要）
 
 ## 変更履歴
+
+### v1.4.0 Beta 3 (2026-12-01)
+- マスターチェーン追加（試聴のみ・書き出しは常にドライ）：
+  EQ 3バンド（Low シェルフ／Peak／High シェルフ）にモード切替
+  Digital（クリーン）／ N（Neve風：広いQ＋軽い tanh サチュレーション）／
+  ISO（アイソレーター：-∞フルキル〜+6dB、LR クロスオーバー 250Hz／4kHz 固定）
+- 内蔵リバーブ追加（JUCE dsp::Reverb、Mix／Size／Damping／Width）
+- ソフトクリッパー追加（tanh、Ceiling −6〜0dB＋Amount）
+- LUFS メーター表示追加（BS.1770 K-weighting、Momentary／Short-term／Peak dBFS、正規化なし）
 
 ### v1.3.0 Beta 2 (2026-11-27)
 - 色覚設定を追加: UIパレットを Normal / P型（Protan）/ D型（Deutan）/ T型（Tritan）に切替可能
