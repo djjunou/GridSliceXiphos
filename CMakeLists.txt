@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(GridSliceXiphos VERSION 1.4.0) # release label: Beta 3
+project(GridSliceXiphos VERSION 1.4.0) # release label: Beta 4
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,6 +54,7 @@ target_compile_definitions(GridSliceXiphos PUBLIC
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_USE_MP3AUDIOFORMAT=1
 )
 
 target_link_libraries(GridSliceXiphos PRIVATE
@@ -72,4 +73,42 @@ if(GRIDSLICEX_BUILD_TESTS)
     add_executable(test_slicegrid tests/test_slicegrid.cpp)
     target_include_directories(test_slicegrid PRIVATE src)
     add_test(NAME slicegrid COMMAND test_slicegrid)
+
+    # --- Full functional test harness (processor + editor + hosted VST3) --
+    juce_add_console_app(GridSliceXiphosFullTests
+        PRODUCT_NAME "GridSliceXiphosFullTests"
+    )
+    target_sources(GridSliceXiphosFullTests PRIVATE
+        tests/test_processor.cpp
+        src/PluginProcessor.cpp
+        src/PluginEditor.cpp
+    )
+    target_include_directories(GridSliceXiphosFullTests PRIVATE src)
+    target_compile_definitions(GridSliceXiphosFullTests PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_DISPLAY_SPLASH_SCREEN=0
+        JUCE_PLUGINHOST_VST3=1
+        JUCE_MODAL_LOOPS_PERMITTED=1
+        JUCE_USE_MP3AUDIOFORMAT=1
+    )
+    target_link_libraries(GridSliceXiphosFullTests PRIVATE
+        GridSliceXiphosSkins
+        juce::juce_audio_formats
+        juce::juce_audio_processors
+        juce::juce_audio_utils
+        juce::juce_dsp
+        juce::juce_gui_basics
+        juce::juce_recommended_config_flags
+    )
+    if(UNIX AND NOT APPLE)
+        # The harness installs its own X error handler (JUCE only does
+        # so for standalone apps; without one, Xlib exits on BadAtom
+        # under a bare Xvfb server).
+        target_link_libraries(GridSliceXiphosFullTests PRIVATE X11)
+    endif()
+    add_test(NAME processor_full COMMAND GridSliceXiphosFullTests
+        ""
+        "${CMAKE_BINARY_DIR}/GridSliceXiphos_artefacts/$<CONFIG>/VST3/GridSliceXiphos.vst3"
+        "${CMAKE_BINARY_DIR}/fulltest-output")
 endif()
