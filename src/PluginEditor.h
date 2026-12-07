@@ -98,7 +98,7 @@ private:
     void timerCallback() override;
     void chooseAndLoadSample();
     void chooseAndExport();
-    void reloadGuiImageIfNeeded();
+    void reloadGuiImageIfNeeded (int skinIndexOverride = -1);
     void updateInfoLabel();
     void showTutorial();
     void applyPalette();
@@ -139,13 +139,13 @@ private:
     juce::Label eqModeTitle, eqLowLabel, eqMidLabel, eqHighLabel,
                 isoLowLabel, isoMidLabel, isoHighLabel,
                 eqLowFreqLabel, eqMidFreqLabel, eqHighFreqLabel,
-                revMixLabel, revSizeLabel, revDampLabel,
+                revMixLabel, revSizeLabel, revDampLabel, revWidthLabel,
                 clipCeilLabel, clipAmtLabel;
     juce::ComboBox eqModeBox;
     juce::Slider eqLowSlider, eqMidSlider, eqHighSlider,
                  isoLowSlider, isoMidSlider, isoHighSlider,
                  eqLowFreqSlider, eqMidFreqSlider, eqHighFreqSlider,
-                 revMixSlider, revSizeSlider, revDampSlider,
+                 revMixSlider, revSizeSlider, revDampSlider, revWidthSlider,
                  clipCeilSlider, clipAmtSlider;
     juce::Label lufsLabel;
 
@@ -159,9 +159,12 @@ private:
     std::unique_ptr<SliderAtt> eqLowAtt, eqMidAtt, eqHighAtt,
                                isoLowAtt, isoMidAtt, isoHighAtt,
                                eqLowFreqAtt, eqMidFreqAtt, eqHighFreqAtt,
-                               revMixAtt, revSizeAtt, revDampAtt,
+                               revMixAtt, revSizeAtt, revDampAtt, revWidthAtt,
                                clipCeilAtt, clipAmtAtt;
     int currentPaletteIndex = -1;
+    int lastSensitivityIndex = -1;
+    float lastImgOpacity = -1.0f;
+    int lastBgAspect = -1;
 
     std::unique_ptr<juce::FileChooser> chooser;
     int lastPlayingSlice = -2;

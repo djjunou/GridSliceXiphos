@@ -487,6 +487,7 @@ GridSliceXiphosEditor::GridSliceXiphosEditor (GridSliceXiphosProcessor& p)
     setupSlider (revMixSlider, revMixLabel, "Rev Mix");
     setupSlider (revSizeSlider, revSizeLabel, "Rev Size");
     setupSlider (revDampSlider, revDampLabel, "Rev Damp");
+    setupSlider (revWidthSlider, revWidthLabel, "Rev Width");
     setupSlider (clipCeilSlider, clipCeilLabel, "Clip Ceil");
     setupSlider (clipAmtSlider, clipAmtLabel, "Clip Amt");
 
@@ -514,7 +515,11 @@ GridSliceXiphosEditor::GridSliceXiphosEditor (GridSliceXiphosProcessor& p)
     playModeAtt.reset (new ComboAtt (apvts, GridSliceXiphosProcessor::pidPlayMode, playModeBox));
     filterAtt.reset (new ComboAtt (apvts, GridSliceXiphosProcessor::pidFilterType, filterBox));
     skinAtt.reset (new ComboAtt (apvts, GridSliceXiphosProcessor::pidSkin, skinBox));
-    skinBox.onChange = [this] { loadedImageKey.clear(); reloadGuiImageIfNeeded(); };
+    // NOTE: combo onChange handlers read the combo's selected index,
+    // not the APVTS raw atomic: on message-thread parameter changes
+    // the attachment updates the combo before APVTS refreshes its
+    // atomic, so the atomic can still hold the previous value here.
+    skinBox.onChange = [this] { loadedImageKey.clear(); reloadGuiImageIfNeeded (skinBox.getSelectedItemIndex()); };
     syncAtt.reset (new ButtonAtt (apvts, GridSliceXiphosProcessor::pidSyncHost, syncToggle));
 
     attackAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidAttack, attackSlider));
@@ -543,6 +548,7 @@ GridSliceXiphosEditor::GridSliceXiphosEditor (GridSliceXiphosProcessor& p)
     revMixAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevMix, revMixSlider));
     revSizeAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevSize, revSizeSlider));
     revDampAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevDamp, revDampSlider));
+    revWidthAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidRevWidth, revWidthSlider));
     clipCeilAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidClipCeil, clipCeilSlider));
     clipAmtAtt.reset (new SliderAtt (apvts, GridSliceXiphosProcessor::pidClipAmt, clipAmtSlider));
     eqModeBox.onChange = [this] { updateEqVisibility(); };
@@ -664,7 +670,7 @@ void GridSliceXiphosEditor::paint (juce::Graphics& g)
     g.drawRoundedRectangle (badge, 10.0f, 1.2f);
     g.setColour (juce::Colours::white);
     g.setFont (juce::Font (12.0f, juce::Font::bold));
-    g.drawText ("Beta 3", badge.toNearestInt(), juce::Justification::centred);
+    g.drawText ("Beta 4", badge.toNearestInt(), juce::Justification::centred);
 
     // Gold medal seals (top-right).
     {
@@ -715,11 +721,13 @@ void GridSliceXiphosEditor::paint (juce::Graphics& g)
     }
 }
 
-void GridSliceXiphosEditor::reloadGuiImageIfNeeded()
+void GridSliceXiphosEditor::reloadGuiImageIfNeeded (int skinIndexOverride)
 {
-    const int skin = (int) proc.getApvts()
-                             .getRawParameterValue (GridSliceXiphosProcessor::pidSkin)
-                             ->load();
+    const int skin = skinIndexOverride >= 0
+                         ? skinIndexOverride
+                         : (int) proc.getApvts()
+                                     .getRawParameterValue (GridSliceXiphosProcessor::pidSkin)
+                                     ->load();
     const juce::String key = juce::String (skin);
     if (key == loadedImageKey)
         return;
@@ -795,8 +803,8 @@ void GridSliceXiphosEditor::resized()
     placeRowIn (bottomArea, { { &eqLowFreqLabel, &eqLowFreqSlider }, { &eqMidFreqLabel, &eqMidFreqSlider },
                               { &eqHighFreqLabel, &eqHighFreqSlider } });
     placeRowIn (bottomArea, { { &revMixLabel, &revMixSlider }, { &revSizeLabel, &revSizeSlider },
-                              { &revDampLabel, &revDampSlider }, { &clipCeilLabel, &clipCeilSlider },
-                              { &clipAmtLabel, &clipAmtSlider } });
+                              { &revDampLabel, &revDampSlider }, { &revWidthLabel, &revWidthSlider },
+                              { &clipCeilLabel, &clipCeilSlider }, { &clipAmtLabel, &clipAmtSlider } });
 
     // ADSR knob row: labels strip + knobs.
     auto placeKnobs = [&bottomArea] (juce::Label* labels[], juce::Slider* sliders[], int count)
@@ -845,9 +853,8 @@ void GridSliceXiphosEditor::resized()
 
 void GridSliceXiphosEditor::updateEqVisibility()
 {
-    const bool iso = (int) proc.getApvts()
-                              .getRawParameterValue (GridSliceXiphosProcessor::pidEqMode)
-                              ->load() == 2;
+    // Combo index, not the APVTS atomic (see skinBox.onChange note).
+    const bool iso = eqModeBox.getSelectedItemIndex() == 2;
     for (auto* c : { (juce::Component*) &eqLowSlider, (juce::Component*) &eqMidSlider,
                      (juce::Component*) &eqHighSlider, (juce::Component*) &eqLowLabel,
                      (juce::Component*) &eqMidLabel, (juce::Component*) &eqHighLabel,
@@ -876,6 +883,24 @@ void GridSliceXiphosEditor::updateLufsLabel()
 void GridSliceXiphosEditor::timerCallback()
 {
     reloadGuiImageIfNeeded();
+    // Re-sync combo-driven UI state and repaint the background when
+    // opacity/aspect changed (slider drags otherwise only repaint
+    // the slider's own area, leaving the skin dimming stale).
+    applyPalette();
+    applySensitivity();
+    updateEqVisibility();
+    const float opacity = proc.getApvts()
+                              .getRawParameterValue (GridSliceXiphosProcessor::pidImgOpacity)
+                              ->load();
+    const int aspect = (int) proc.getApvts()
+                                 .getRawParameterValue (GridSliceXiphosProcessor::pidBgAspect)
+                                 ->load();
+    if (opacity != lastImgOpacity || aspect != lastBgAspect)
+    {
+        lastImgOpacity = opacity;
+        lastBgAspect = aspect;
+        repaint();
+    }
     updateInfoLabel();
     updateLufsLabel();
     const int playing = proc.getCurrentlyPlayingSlice();
@@ -921,9 +946,7 @@ void GridSliceXiphosEditor::updateInfoLabel()
 
 void GridSliceXiphosEditor::applyPalette()
 {
-    const int idx = (int) proc.getApvts()
-                             .getRawParameterValue (GridSliceXiphosProcessor::pidUiColor)
-                             ->load();
+    const int idx = uiColorBox.getSelectedItemIndex();
     if (idx == currentPaletteIndex)
         return;
     currentPaletteIndex = idx;
@@ -936,9 +959,10 @@ void GridSliceXiphosEditor::applyPalette()
 
 void GridSliceXiphosEditor::applySensitivity()
 {
-    const int idx = (int) proc.getApvts()
-                             .getRawParameterValue (GridSliceXiphosProcessor::pidSensitivity)
-                             ->load();
+    const int idx = sensitivityBox.getSelectedItemIndex();
+    if (idx == lastSensitivityIndex)
+        return;
+    lastSensitivityIndex = idx;
     static const int dragPx[4] = { 420, 250, 140, 70 };
     const int drag = dragPx[juce::jlimit (0, 3, idx)];
     for (auto* s : { &bpmSlider, &offsetSlider, &rootSlider, &fadeSlider,
@@ -947,7 +971,7 @@ void GridSliceXiphosEditor::applySensitivity()
                      &eqLowSlider, &eqMidSlider, &eqHighSlider,
                      &isoLowSlider, &isoMidSlider, &isoHighSlider,
                      &eqLowFreqSlider, &eqMidFreqSlider, &eqHighFreqSlider,
-                     &revMixSlider, &revSizeSlider, &revDampSlider,
+                     &revMixSlider, &revSizeSlider, &revDampSlider, &revWidthSlider,
                      &clipCeilSlider, &clipAmtSlider })
         s->setMouseDragSensitivity (drag);
 }
@@ -989,7 +1013,7 @@ Slicex の頭出し（先頭からの再生）とは違い、等間隔グリッ�
 ・BG Aspect：壁紙の比率（Native / 4:3→16:9 / 16:10→16:9）
 ・Sensitivity：スライダーとノブのドラッグ感度
 ・EQ Mode：Digital（クリーン）／ N（Neve風の軽いサチュレーション）／ ISO（-∞フルキルのアイソレーター、250Hz/4kHz固定）
-・Rev Mix ほかのリバーブ、Clip（ソフトクリッパー）は試聴用です。書き出しは常にドライです
+・フィルター／EQ／リバーブ／Clip は試聴用です。Export Slices の書き出しは常にドライです（かけた音が欲しい場合は FL でレンダリングしてください）
 ・右下の LUFS 表示（M / S / Peak）は出力の目安です
 
 ※ 本プラグインは Beta 版です。自己責任でお使いください。
@@ -1055,11 +1079,14 @@ void GridSliceXiphosEditor::chooseAndExport()
                                   return;
                               juce::String err;
                               const int n = proc.exportSlices (dir, err);
+                              juce::String message = n > 0
+                                  ? ("Exported " + juce::String (n) + " slices to:\n"
+                                     + dir.getFullPathName()
+                                     + "\n\n(+ bms/ subfolder and _map.txt)")
+                                  : ("Export failed: " + err);
+                              if (n > 0 && err.isNotEmpty())
+                                  message += "\n\nWarning: " + err;
                               juce::AlertWindow::showMessageBoxAsync (
-                                  juce::AlertWindow::InfoIcon, "GridSliceXiphos",
-                                  n > 0 ? ("Exported " + juce::String (n) + " slices to:\n"
-                                           + dir.getFullPathName()
-                                           + "\n\n(+ bms/ subfolder and _map.txt)")
-                                        : ("Export failed: " + err));
+                                  juce::AlertWindow::InfoIcon, "GridSliceXiphos", message);
                           });
 }

@@ -46,7 +46,7 @@ public:
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 3.0; } // reverb tail
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -141,6 +141,7 @@ private:
         float velocity = 1.0f;
         double env = 0.0;        // current envelope level 0..1
         int envStage = 0;        // 0 attack, 1 decay, 2 sustain, 3 release
+        juce::uint64 startOrder = 0; // for oldest-voice stealing
     };
 
     void startVoice (int sliceIndex, int midiNote, float velocity,
@@ -165,21 +166,33 @@ private:
     std::atomic<double> hostBpm { 0.0 };
 
     std::array<Voice, 32> voices;               // audio thread only
+    juce::uint64 voiceCounter = 0;              // audio thread only
     juce::dsp::StateVariableTPTFilter<float> filterL, filterR;
     double currentHostSampleRate = 44100.0;
 
     // Master chain (audio thread only)
     using IIRFilter = juce::dsp::IIR::Filter<float>;
     std::array<IIRFilter, 2> eqLow, eqMid, eqHigh;
+    // EQ coefficient cache (recompute only when parameters change, so
+    // the audio thread does not allocate coefficient objects per block)
+    int lastEqMode = -1;
+    double lastEqSr = 0.0;
+    float lastEqGains[3] = { 0.0f, 0.0f, 0.0f };
+    float lastEqFreqs[3] = { 0.0f, 0.0f, 0.0f };
     std::array<IIRFilter, 2> isoLpA, isoLpB, isoHpA, isoHpB; // LR4 crossovers
-    juce::AudioBuffer<float> isoDry, isoLowBuf, isoHighBuf;
+    std::array<IIRFilter, 2> isoMidLpA, isoMidLpB, isoMidHpA, isoMidHpB; // mid band
+    juce::AudioBuffer<float> isoLowBuf, isoMidBuf, isoHighBuf;
     juce::dsp::Reverb reverb;
 
-    // LUFS (BS.1770 K-weighting) measurement
+    // LUFS (BS.1770 K-weighting) measurement. Block stats are
+    // aggregated into ~5ms hops so the Short-term window covers 3s
+    // regardless of the host block size.
     std::array<IIRFilter, 2> kShelf, kHp;
     struct BlockStat { double sumSq = 0.0; int n = 0; };
     std::array<BlockStat, 1024> statRing {};
     int statHead = 0;
+    double lufsPendingSq = 0.0;
+    int lufsPendingN = 0;
     std::atomic<float> lufsM { -70.0f }, lufsS { -70.0f }, peakDb { -70.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GridSliceXiphosProcessor)

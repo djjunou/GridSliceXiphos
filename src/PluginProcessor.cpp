@@ -186,6 +186,10 @@ void GridSliceXiphosProcessor::prepareToPlay (double sampleRate, int samplesPerB
         isoLpB[(size_t) ch].prepare (spec);
         isoHpA[(size_t) ch].prepare (spec);
         isoHpB[(size_t) ch].prepare (spec);
+        isoMidLpA[(size_t) ch].prepare (spec);
+        isoMidLpB[(size_t) ch].prepare (spec);
+        isoMidHpA[(size_t) ch].prepare (spec);
+        isoMidHpB[(size_t) ch].prepare (spec);
         kShelf[(size_t) ch].prepare (spec);
         kHp[(size_t) ch].prepare (spec);
 
@@ -199,22 +203,34 @@ void GridSliceXiphosProcessor::prepareToPlay (double sampleRate, int samplesPerB
                 sampleRate, 38.13547087602444, 0.5003270373238773);
 
         // ISO crossovers: Linkwitz-Riley 4th order = two cascaded
-        // Butterworth sections (Q = 0.7071) at 250 Hz / 4 kHz.
-        auto lp = juce::dsp::IIR::Coefficients<float>::makeLowPass (sampleRate, 250.0, 0.70710678);
-        auto hp = juce::dsp::IIR::Coefficients<float>::makeHighPass (sampleRate, 4000.0, 0.70710678);
-        isoLpA[(size_t) ch].coefficients = lp;
-        isoLpB[(size_t) ch].coefficients = lp;
-        isoHpA[(size_t) ch].coefficients = hp;
-        isoHpB[(size_t) ch].coefficients = hp;
+        // Butterworth sections (Q = 0.7071) at 250 Hz / 4 kHz. The mid
+        // band is HP250(LP4k(x)) with the same sections, so each band
+        // can be killed independently (a subtractive mid would leave a
+        // phase residual that defeats the low/high kills).
+        auto lp250 = juce::dsp::IIR::Coefficients<float>::makeLowPass (sampleRate, 250.0, 0.70710678);
+        auto hp4k  = juce::dsp::IIR::Coefficients<float>::makeHighPass (sampleRate, 4000.0, 0.70710678);
+        auto lp4k  = juce::dsp::IIR::Coefficients<float>::makeLowPass (sampleRate, 4000.0, 0.70710678);
+        auto hp250 = juce::dsp::IIR::Coefficients<float>::makeHighPass (sampleRate, 250.0, 0.70710678);
+        isoLpA[(size_t) ch].coefficients = lp250;
+        isoLpB[(size_t) ch].coefficients = lp250;
+        isoHpA[(size_t) ch].coefficients = hp4k;
+        isoHpB[(size_t) ch].coefficients = hp4k;
+        isoMidLpA[(size_t) ch].coefficients = lp4k;
+        isoMidLpB[(size_t) ch].coefficients = lp4k;
+        isoMidHpA[(size_t) ch].coefficients = hp250;
+        isoMidHpB[(size_t) ch].coefficients = hp250;
     }
     reverb.prepare (spec2);
     reverb.reset();
-    isoDry.setSize (2, samplesPerBlock);
+    lastEqMode = -1; // force EQ coefficient recompute
     isoLowBuf.setSize (2, samplesPerBlock);
+    isoMidBuf.setSize (2, samplesPerBlock);
     isoHighBuf.setSize (2, samplesPerBlock);
     for (auto& s : statRing)
         s = {};
     statHead = 0;
+    lufsPendingSq = 0.0;
+    lufsPendingN = 0;
     lufsM.store (-70.0f);
     lufsS.store (-70.0f);
     peakDb.store (-70.0f);
@@ -241,6 +257,16 @@ bool GridSliceXiphosProcessor::loadSample (const juce::File& file)
     auto loaded = std::make_shared<LoadedSample>();
     loaded->buffer.setSize ((int) reader->numChannels, (int) reader->lengthInSamples);
     reader->read (&loaded->buffer, 0, (int) reader->lengthInSamples, 0, true, true);
+
+    // Sanitise non-finite samples: a NaN/Inf in a float WAV would
+    // otherwise poison every IIR state downstream permanently.
+    for (int ch = 0; ch < loaded->buffer.getNumChannels(); ++ch)
+    {
+        auto* data = loaded->buffer.getWritePointer (ch);
+        for (int i = 0; i < loaded->buffer.getNumSamples(); ++i)
+            if (! std::isfinite (data[i]))
+                data[i] = 0.0f;
+    }
     loaded->sampleRate = reader->sampleRate;
     loaded->name = file.getFileName();
     loaded->file = file;
@@ -313,10 +339,13 @@ void GridSliceXiphosProcessor::startVoice (int sliceIndex, int midiNote, float v
         return;
 
     Voice* target = nullptr;
+    juce::uint64 oldestOrder = std::numeric_limits<juce::uint64>::max();
     for (auto& v : voices)
+    {
         if (! v.active) { target = &v; break; }
-    if (target == nullptr) // steal the first voice if all are busy
-        target = &voices[0];
+        if (v.startOrder < oldestOrder) { oldestOrder = v.startOrder; target = &v; }
+    }
+    // (target is the oldest voice when all 32 are busy)
 
     target->active = true;
     target->releasing = false;
@@ -327,6 +356,7 @@ void GridSliceXiphosProcessor::startVoice (int sliceIndex, int midiNote, float v
     target->velocity = velocity;
     target->env = 0.0;
     target->envStage = 0;
+    target->startOrder = ++voiceCounter;
     playingSlice.store (sliceIndex);
 }
 
@@ -369,9 +399,12 @@ void GridSliceXiphosProcessor::renderVoices (juce::AudioBuffer<float>& buffer,
 
             // ADSR envelope. Release starts on note-off (gate mode) or
             // when the remaining slice is shorter than the release time,
-            // so the tail stays audible inside the slice.
+            // so the tail stays audible inside the slice. The end-of-
+            // slice release must not pre-empt the attack: with a release
+            // longer than the slice it would otherwise swallow the whole
+            // slice (envelope stuck at 0 in stage 3).
             const double remainHost = (v.endPos - v.pos) / ratio;
-            if (v.releasing || remainHost <= relS)
+            if (v.releasing || (remainHost <= relS && v.envStage >= 1))
                 v.envStage = 3;
 
             switch (v.envStage)
@@ -461,14 +494,72 @@ void GridSliceXiphosProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     const int rootNote = (int) paramFloat (pidRootNote);
     const bool gateMode = paramFloat (pidPlayMode) > 0.5f;
+    const int numSamples = buffer.getNumSamples();
+    const int numChans = buffer.getNumChannels();
 
-    // Audition request from the editor (waveform click)
+    // Render one segment [start, start+len) through voices + filter +
+    // master chain. The block is split at MIDI event positions so
+    // notes start/stop sample-accurately instead of being quantised
+    // to the block start.
+    auto renderSegment = [&] (int start, int len)
+    {
+        if (len <= 0)
+            return;
+        juce::AudioBuffer<float> seg (buffer.getArrayOfWritePointers(), numChans, start, len);
+
+        renderVoices (seg, snap);
+
+        if (fType > 0)
+        {
+            for (int i = 0; i < len; ++i)
+            {
+                seg.setSample (0, i, filterL.processSample (0, seg.getSample (0, i)));
+                if (numChans > 1)
+                    seg.setSample (1, i, filterR.processSample (0, seg.getSample (1, i)));
+            }
+        }
+
+        // Master chain: EQ/ISO -> reverb -> gain -> clipper (monitor
+        // only; slice export always stays dry).
+        applyEqOrIso (seg);
+
+        const float revMix = paramFloat (pidRevMix) * 0.01f;
+        if (revMix > 0.001f)
+        {
+            juce::dsp::Reverb::Parameters rp;
+            rp.roomSize = paramFloat (pidRevSize) * 0.01f;
+            rp.damping = paramFloat (pidRevDamp) * 0.01f;
+            rp.width = paramFloat (pidRevWidth) * 0.01f;
+            rp.wetLevel = revMix;
+            rp.dryLevel = 1.0f - revMix;
+            rp.freezeMode = 0.0f;
+            reverb.setParameters (rp);
+            juce::dsp::AudioBlock<float> block (seg);
+            juce::dsp::ProcessContextReplacing<float> ctx (block);
+            reverb.process (ctx);
+        }
+
+        seg.applyGain (juce::Decibels::decibelsToGain (paramFloat (pidGainDb)));
+
+        applyClipper (seg);
+        measureLufs (seg);
+    };
+
+    // Audition request from the editor (waveform click): starts at 0.
     const int audition = auditionRequest.exchange (-1);
     if (audition >= 0 && snap != nullptr)
         startVoice (audition, rootNote + audition, 1.0f, snap);
 
+    int currentPos = 0;
     for (const auto metadata : midiMessages)
     {
+        const int pos = juce::jlimit (0, numSamples, metadata.samplePosition);
+        if (pos > currentPos)
+        {
+            renderSegment (currentPos, pos - currentPos);
+            currentPos = pos;
+        }
+
         const auto msg = metadata.getMessage();
         if (msg.isNoteOn())
         {
@@ -487,43 +578,7 @@ void GridSliceXiphosProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 v.releasing = true;
         }
     }
-
-    renderVoices (buffer, snap);
-
-    if (fType > 0)
-    {
-        for (int i = 0; i < buffer.getNumSamples(); ++i)
-        {
-            buffer.setSample (0, i, filterL.processSample (0, buffer.getSample (0, i)));
-            if (buffer.getNumChannels() > 1)
-                buffer.setSample (1, i, filterR.processSample (0, buffer.getSample (1, i)));
-        }
-    }
-
-    // Master chain: EQ/ISO -> reverb -> gain -> clipper (monitor only;
-    // slice export always stays dry).
-    applyEqOrIso (buffer);
-
-    const float revMix = paramFloat (pidRevMix) * 0.01f;
-    if (revMix > 0.001f)
-    {
-        juce::dsp::Reverb::Parameters rp;
-        rp.roomSize = paramFloat (pidRevSize) * 0.01f;
-        rp.damping = paramFloat (pidRevDamp) * 0.01f;
-        rp.width = paramFloat (pidRevWidth) * 0.01f;
-        rp.wetLevel = revMix;
-        rp.dryLevel = 1.0f - revMix;
-        rp.freezeMode = 0.0f;
-        reverb.setParameters (rp);
-        juce::dsp::AudioBlock<float> block (buffer);
-        juce::dsp::ProcessContextReplacing<float> ctx (block);
-        reverb.process (ctx);
-    }
-
-    buffer.applyGain (juce::Decibels::decibelsToGain (paramFloat (pidGainDb)));
-
-    applyClipper (buffer);
-    measureLufs (buffer);
+    renderSegment (currentPos, numSamples - currentPos);
 }
 
 //==============================================================================
@@ -539,12 +594,14 @@ void GridSliceXiphosProcessor::applyEqOrIso (juce::AudioBuffer<float>& buffer)
 
     if (mode == 2)
     {
-        // ISO: Linkwitz-Riley crossovers at 250 Hz / 4 kHz; the mid band
-        // is what remains (in - low - high), so the bands sum flat.
-        if (isoDry.getNumSamples() < n)
+        // ISO: 3-way Linkwitz-Riley isolator (250 Hz / 4 kHz). The mid
+        // band is HP250(LP4k(x)) from the same LR sections, so each
+        // band kills independently and the three bands sum flat in
+        // magnitude at unity gains.
+        if (isoLowBuf.getNumSamples() < n)
         {
-            isoDry.setSize (2, n, false, false, true);
             isoLowBuf.setSize (2, n, false, false, true);
+            isoMidBuf.setSize (2, n, false, false, true);
             isoHighBuf.setSize (2, n, false, false, true);
         }
         auto levelGain = [] (float db)
@@ -557,26 +614,29 @@ void GridSliceXiphosProcessor::applyEqOrIso (juce::AudioBuffer<float>& buffer)
 
         for (int ch = 0; ch < numCh; ++ch)
         {
-            isoDry.copyFrom (ch, 0, buffer, ch, 0, n);
             auto& lpA = isoLpA[(size_t) ch];
             auto& lpB = isoLpB[(size_t) ch];
             auto& hpA = isoHpA[(size_t) ch];
             auto& hpB = isoHpB[(size_t) ch];
+            auto& mLpA = isoMidLpA[(size_t) ch];
+            auto& mLpB = isoMidLpB[(size_t) ch];
+            auto& mHpA = isoMidHpA[(size_t) ch];
+            auto& mHpB = isoMidHpB[(size_t) ch];
             for (int i = 0; i < n; ++i)
             {
-                const float x = isoDry.getSample (ch, i);
+                const float x = buffer.getSample (ch, i);
                 isoLowBuf.setSample (ch, i, lpB.processSample (lpA.processSample (x)));
                 isoHighBuf.setSample (ch, i, hpB.processSample (hpA.processSample (x)));
+                isoMidBuf.setSample (ch, i,
+                                     mHpB.processSample (mHpA.processSample (
+                                         mLpB.processSample (mLpA.processSample (x)))));
             }
         }
         for (int ch = 0; ch < numCh; ++ch)
             for (int i = 0; i < n; ++i)
-            {
-                const float lo = isoLowBuf.getSample (ch, i);
-                const float hi = isoHighBuf.getSample (ch, i);
-                const float mid = isoDry.getSample (ch, i) - lo - hi;
-                buffer.setSample (ch, i, lo * lg + mid * mg + hi * hg);
-            }
+                buffer.setSample (ch, i, isoLowBuf.getSample (ch, i) * lg
+                                              + isoMidBuf.getSample (ch, i) * mg
+                                              + isoHighBuf.getSample (ch, i) * hg);
         return;
     }
 
@@ -589,15 +649,35 @@ void GridSliceXiphosProcessor::applyEqOrIso (juce::AudioBuffer<float>& buffer)
 
     const double qShelf = neve ? 0.5 : 0.9;   // N mode: gentler shoulders
     const double qMid = neve ? 0.6 : 1.2;     // N mode: wider peak
+
+    // Recompute coefficients only when a relevant parameter changed
+    // (allocating coefficient objects every block is not realtime-safe).
+    const float fL = paramFloat (pidEqLowFreq);
+    const float fM = paramFloat (pidEqMidFreq);
+    const float fH = paramFloat (pidEqHighFreq);
+    if (mode != lastEqMode || ! juce::exactlyEqual (sr, lastEqSr)
+        || ! juce::exactlyEqual (gL, lastEqGains[0]) || ! juce::exactlyEqual (gM, lastEqGains[1])
+        || ! juce::exactlyEqual (gH, lastEqGains[2])
+        || ! juce::exactlyEqual (fL, lastEqFreqs[0]) || ! juce::exactlyEqual (fM, lastEqFreqs[1])
+        || ! juce::exactlyEqual (fH, lastEqFreqs[2]))
+    {
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            eqLow[(size_t) ch].coefficients = Coeffs::makeLowShelf (
+                sr, fL, qShelf, juce::Decibels::decibelsToGain (gL));
+            eqMid[(size_t) ch].coefficients = Coeffs::makePeakFilter (
+                sr, fM, qMid, juce::Decibels::decibelsToGain (gM));
+            eqHigh[(size_t) ch].coefficients = Coeffs::makeHighShelf (
+                sr, fH, qShelf, juce::Decibels::decibelsToGain (gH));
+        }
+        lastEqMode = mode;
+        lastEqSr = sr;
+        lastEqGains[0] = gL; lastEqGains[1] = gM; lastEqGains[2] = gH;
+        lastEqFreqs[0] = fL; lastEqFreqs[1] = fM; lastEqFreqs[2] = fH;
+    }
+
     for (int ch = 0; ch < numCh; ++ch)
     {
-        eqLow[(size_t) ch].coefficients = Coeffs::makeLowShelf (
-            sr, paramFloat (pidEqLowFreq), qShelf, juce::Decibels::decibelsToGain (gL));
-        eqMid[(size_t) ch].coefficients = Coeffs::makePeakFilter (
-            sr, paramFloat (pidEqMidFreq), qMid, juce::Decibels::decibelsToGain (gM));
-        eqHigh[(size_t) ch].coefficients = Coeffs::makeHighShelf (
-            sr, paramFloat (pidEqHighFreq), qShelf, juce::Decibels::decibelsToGain (gH));
-
         for (int i = 0; i < n; ++i)
         {
             float s = buffer.getSample (ch, i);
@@ -643,10 +723,21 @@ void GridSliceXiphosProcessor::measureLufs (juce::AudioBuffer<float>& buffer)
             sumSq += (double) s * (double) s;
         }
 
-    auto& st = statRing[(size_t) statHead];
-    st.sumSq = sumSq;
-    st.n = n;
-    statHead = (statHead + 1) % (int) statRing.size();
+    // Aggregate into ~5ms hops before pushing to the ring, so the
+    // 1024-entry ring always spans >5s (a per-block ring would cover
+    // less than the 3s Short-term window at small block sizes).
+    lufsPendingSq += sumSq;
+    lufsPendingN += n;
+    const int hopSamples = juce::jmax (1, (int) (currentHostSampleRate * 0.005));
+    if (lufsPendingN >= hopSamples)
+    {
+        auto& st = statRing[(size_t) statHead];
+        st.sumSq = lufsPendingSq;
+        st.n = lufsPendingN;
+        statHead = (statHead + 1) % (int) statRing.size();
+        lufsPendingSq = 0.0;
+        lufsPendingN = 0;
+    }
 
     auto windowLufs = [this] (double seconds)
     {
@@ -670,7 +761,9 @@ void GridSliceXiphosProcessor::measureLufs (juce::AudioBuffer<float>& buffer)
     lufsM.store ((float) windowLufs (0.4));
     lufsS.store ((float) windowLufs (3.0));
     const float newPeakDb = peak > 0.0f ? juce::Decibels::gainToDecibels (peak) : -70.0f;
-    peakDb.store (juce::jmax (newPeakDb, peakDb.load() - 0.3f));
+    // Time-based peak decay (~25 dB/s), independent of block size.
+    const float decayDb = 25.0f * (float) n / (float) currentHostSampleRate;
+    peakDb.store (juce::jmax (newPeakDb, peakDb.load() - decayDb));
 }
 
 //==============================================================================
@@ -709,6 +802,29 @@ int GridSliceXiphosProcessor::exportSlices (const juce::File& outputDir, juce::S
             << "  division: " << gridslice::divisionName ((int) paramFloat (pidDivision))
             << "  rootNote: " << (int) paramFloat (pidRootNote) << "\n\n";
 
+    // BMS #WAV numbers are two base-36 digits: at most 1295 (ZZ)
+    // slices can be represented. Beyond that, bms/ output is capped
+    // (instead of silently overwriting ZZ.wav) and the map warns.
+    constexpr int maxBmsSlices = 1295;
+    int written = 0;
+    int failed = 0;
+
+    auto writeSliceFile = [&] (const juce::File& target, const juce::AudioBuffer<float>& slice, int len)
+    {
+        target.deleteFile();
+        std::unique_ptr<juce::FileOutputStream> stream (target.createOutputStream());
+        if (stream == nullptr)
+            return false;
+        std::unique_ptr<juce::AudioFormatWriter> writer (
+            wavFormat.createWriterFor (stream.get(), snap->sampleRate,
+                                       (unsigned int) slice.getNumChannels(),
+                                       24, {}, 0));
+        if (writer == nullptr)
+            return false;
+        stream.release(); // writer owns it now
+        return writer->writeFromAudioSampleBuffer (slice, 0, len);
+    };
+
     for (int i = 0; i < count; ++i)
     {
         const long long start = sliceStartSamples (i);
@@ -724,23 +840,17 @@ int GridSliceXiphosProcessor::exportSlices (const juce::File& outputDir, juce::S
             slice.copyFrom (ch, 0, snap->buffer, ch, startInt, lenInt);
 
         const juce::String decName = prefix + "_" + juce::String (i + 1).paddedLeft ('0', count >= 1000 ? 4 : 3) + ".wav";
-        const juce::String bmsName = gridslice::bmsNumber (i) + ".wav";
 
-        for (auto target : { outputDir.getChildFile (decName), bmsDir.getChildFile (bmsName) })
+        if (writeSliceFile (outputDir.getChildFile (decName), slice, len))
+            ++written;
+        else
+            ++failed;
+
+        if (i < maxBmsSlices)
         {
-            target.deleteFile();
-            std::unique_ptr<juce::FileOutputStream> stream (target.createOutputStream());
-            if (stream == nullptr)
-                continue;
-            std::unique_ptr<juce::AudioFormatWriter> writer (
-                wavFormat.createWriterFor (stream.get(), snap->sampleRate,
-                                           (unsigned int) slice.getNumChannels(),
-                                           24, {}, 0));
-            if (writer != nullptr)
-            {
-                writer->writeFromAudioSampleBuffer (slice, 0, len);
-                stream.release(); // writer owns it now
-            }
+            const juce::String bmsName = gridslice::bmsNumber (i) + ".wav";
+            if (! writeSliceFile (bmsDir.getChildFile (bmsName), slice, len))
+                ++failed;
         }
 
         const double lenMs = 1000.0 * (double) len / snap->sampleRate;
@@ -752,12 +862,21 @@ int GridSliceXiphosProcessor::exportSlices (const juce::File& outputDir, juce::S
     }
 
     mapText << "\n# BMS #WAV definitions (files in bms/ subfolder)\n";
-    for (int i = 0; i < count; ++i)
+    const int bmsCount = juce::jmin (count, maxBmsSlices);
+    for (int i = 0; i < bmsCount; ++i)
         mapText << "#WAV" << gridslice::bmsNumber (i) << " "
                 << gridslice::bmsNumber (i) << ".wav\n";
+    if (count > maxBmsSlices)
+        mapText << "# WARNING: " << count << " slices exceed the BMS #WAV limit of "
+                << maxBmsSlices << " (ZZ); bms/ contains the first " << maxBmsSlices
+                << " slices only. The numbered WAV export contains all slices.\n";
 
-    outputDir.getChildFile ("_map.txt").replaceWithText (mapText);
-    return count;
+    if (! outputDir.getChildFile ("_map.txt").replaceWithText (mapText))
+        ++failed;
+
+    if (failed > 0)
+        errorMessage = juce::String (failed) + " slice file(s) could not be written.";
+    return written;
 }
 
 //==============================================================================
